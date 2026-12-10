@@ -32,3 +32,7 @@ One action per swipe; lift fingers to re-arm.
 ## Other
 
 `make logs` tails `~/Library/Logs/aeroswipe.log`. `make uninstall` removes it.
+
+## License
+
+MIT
