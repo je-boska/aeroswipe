@@ -1,0 +1,10 @@
+# aeroswipe config. Restart after edits: make -C ~/DEV/aeroswipe restart
+fingers = 4
+# centroid travel needed, fraction of trackpad width
+distance = 0.10
+# horizontal travel must be >= ratio * vertical travel
+ratio = 1.5
+debug = false
+# fingers move left / right (natural direction)
+swipe_left = aerospace list-workspaces --monitor focused | aerospace workspace --wrap-around --stdin next
+swipe_right = aerospace list-workspaces --monitor focused | aerospace workspace --wrap-around --stdin prev
