@@ -4,6 +4,8 @@ fingers = 4
 distance = 0.10
 # horizontal travel must be >= ratio * vertical travel
 ratio = 1.5
+# swallow the scroll events macOS generates during a swipe (needs Accessibility)
+block_scroll = true
 debug = false
 # fingers move left / right (natural direction)
 swipe_left = aerospace list-workspaces --monitor focused | aerospace workspace --wrap-around --stdin next

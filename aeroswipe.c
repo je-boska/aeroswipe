@@ -7,6 +7,7 @@
 //
 // Devices are re-attached on wake and when a trackpad is (re)connected.
 
+#include <ApplicationServices/ApplicationServices.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -17,6 +18,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdatomic.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -77,6 +79,7 @@ static struct {
 	float distance; // centroid travel, fraction of pad width
 	float ratio; // required |dx| / |dy|
 	bool debug;
+	bool block_scroll; // swallow scroll events while a swipe is on the pad
 	char left_cmd[MAX_CMD]; // fingers move left
 	char right_cmd[MAX_CMD]; // fingers move right
 } cfg = {
@@ -84,6 +87,7 @@ static struct {
 	.distance = 0.10f,
 	.ratio = 1.5f,
 	.debug = false,
+	.block_scroll = true,
 	// Natural direction: fingers left -> next workspace, like the old setup.
 	.left_cmd = "aerospace list-workspaces --monitor focused | aerospace workspace --wrap-around --stdin next",
 	.right_cmd = "aerospace list-workspaces --monitor focused | aerospace workspace --wrap-around --stdin prev",
@@ -145,6 +149,8 @@ static void load_config(void)
 			cfg.ratio = strtof(val, NULL);
 		else if (!strcmp(key, "debug"))
 			cfg.debug = !strcmp(val, "true") || !strcmp(val, "1");
+		else if (!strcmp(key, "block_scroll"))
+			cfg.block_scroll = !strcmp(val, "true") || !strcmp(val, "1");
 		else if (!strcmp(key, "swipe_left"))
 			snprintf(cfg.left_cmd, sizeof cfg.left_cmd, "%s", val);
 		else if (!strcmp(key, "swipe_right"))
@@ -178,12 +184,33 @@ typedef struct {
 	MTDeviceRef dev;
 	bool tracking; // exactly cfg.fingers down, baseline set
 	bool fired; // already fired during this touch sequence
+	bool latched; // cfg.fingers were down at some point in this sequence
 	float x0, y0; // baseline centroid
 	int ids[16]; // finger identifiers forming the baseline (sorted)
 } recognizer;
 
 static recognizer g_rec[MAX_DEVICES];
 static pthread_mutex_t g_rec_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Scroll blocking state, read by the event tap on the main thread.
+// g_block_scroll: number of devices with a latched (swipe-sized) touch.
+// g_block_momentum: a latched touch just ended; drop its inertial scroll
+// until the next real (non-momentum) scroll event.
+static atomic_int g_block_scroll = 0;
+static atomic_bool g_block_momentum = false;
+
+static void set_latched(recognizer* r, bool on)
+{
+	if (r->latched == on)
+		return;
+	r->latched = on;
+	if (on) {
+		atomic_fetch_add(&g_block_scroll, 1);
+	} else {
+		atomic_fetch_sub(&g_block_scroll, 1);
+		atomic_store(&g_block_momentum, true);
+	}
+}
 
 static recognizer* rec_for(MTDeviceRef dev)
 {
@@ -229,8 +256,15 @@ static int contact_frame(MTDeviceRef dev, MTTouch* t, int n, double ts, int fram
 		// All fingers up: re-arm.
 		r->tracking = false;
 		r->fired = false;
+		set_latched(r, false);
 		goto out;
 	}
+
+	// Once a swipe-sized touch is on the pad, block scrolling until every
+	// finger lifts (fingers leave one by one, so the tail looks like a
+	// 2-finger scroll otherwise).
+	if (count >= cfg.fingers)
+		set_latched(r, true);
 
 	if (count != cfg.fingers || r->fired) {
 		r->tracking = false;
@@ -291,6 +325,7 @@ static void detach_devices(void)
 
 	pthread_mutex_lock(&g_rec_lock);
 	memset(g_rec, 0, sizeof g_rec);
+	atomic_store(&g_block_scroll, 0);
 	pthread_mutex_unlock(&g_rec_lock);
 }
 
@@ -389,6 +424,85 @@ static void setup_notifications(void)
 }
 
 // ---------------------------------------------------------------------------
+// Scroll suppression
+//
+// With "Swipe between full-screen apps" off, macOS turns a 4-finger swipe
+// into ordinary scroll events. An active event tap drops them while the
+// recognizer has a swipe-sized touch latched. Needs Accessibility.
+
+static CFMachPortRef g_tap = NULL;
+
+static CGEventRef tap_cb(CGEventTapProxy proxy, CGEventType type, CGEventRef ev, void* info)
+{
+	(void)proxy;
+	(void)info;
+	if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+		if (g_tap)
+			CGEventTapEnable(g_tap, true);
+		return ev;
+	}
+	if (type != kCGEventScrollWheel)
+		return ev;
+
+	bool momentum = CGEventGetIntegerValueField(ev, kCGScrollWheelEventMomentumPhase) != 0;
+	if (atomic_load(&g_block_scroll) > 0)
+		return NULL;
+	if (momentum) {
+		if (atomic_load(&g_block_momentum))
+			return NULL;
+	} else {
+		atomic_store(&g_block_momentum, false);
+	}
+	return ev;
+}
+
+static void ensure_tap(void)
+{
+	if (g_tap) {
+		if (!CGEventTapIsEnabled(g_tap)) {
+			logmsg("event tap was disabled, re-enabling");
+			CGEventTapEnable(g_tap, true);
+		}
+		return;
+	}
+	g_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+		kCGEventTapOptionDefault, CGEventMaskBit(kCGEventScrollWheel), tap_cb, NULL);
+	if (!g_tap)
+		return;
+	CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(NULL, g_tap, 0);
+	CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+	CFRelease(src);
+	CGEventTapEnable(g_tap, true);
+	logmsg("scroll blocking active");
+}
+
+static void tap_timer_fire(CFRunLoopTimerRef timer, void* info)
+{
+	(void)timer;
+	(void)info;
+	ensure_tap();
+}
+
+static void setup_scroll_block(void)
+{
+	const void* keys[] = { kAXTrustedCheckOptionPrompt };
+	const void* vals[] = { kCFBooleanTrue };
+	CFDictionaryRef opts = CFDictionaryCreate(NULL, keys, vals, 1,
+		&kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	bool trusted = AXIsProcessTrustedWithOptions(opts);
+	CFRelease(opts);
+
+	ensure_tap();
+	if (!g_tap)
+		logmsg("scroll blocking waiting for Accessibility permission (trusted=%d)", trusted);
+	// Keep retrying (permission granted later) and re-enable if macOS
+	// disabled the tap (e.g. across sleep).
+	CFRunLoopTimerRef t = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 5, 5, 0, 0,
+		tap_timer_fire, NULL);
+	CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+}
+
+// ---------------------------------------------------------------------------
 
 int main(void)
 {
@@ -396,8 +510,8 @@ int main(void)
 	signal(SIGPIPE, SIG_IGN);
 
 	load_config();
-	logmsg("aeroswipe: fingers=%d distance=%.3f ratio=%.2f debug=%d",
-		cfg.fingers, cfg.distance, cfg.ratio, cfg.debug);
+	logmsg("aeroswipe: fingers=%d distance=%.3f ratio=%.2f block_scroll=%d debug=%d",
+		cfg.fingers, cfg.distance, cfg.ratio, cfg.block_scroll, cfg.debug);
 	logmsg("left:  %s", cfg.left_cmd);
 	logmsg("right: %s", cfg.right_cmd);
 
@@ -408,6 +522,8 @@ int main(void)
 
 	setup_notifications();
 	attach_devices();
+	if (cfg.block_scroll)
+		setup_scroll_block();
 	CFRunLoopRun();
 	return 0;
 }
